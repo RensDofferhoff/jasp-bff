@@ -22,6 +22,8 @@ from typing import Literal, Sequence
 import numpy as np
 from scipy import integrate, optimize, special, stats
 
+import jasp_bayes as jbayes
+
 Alternative = Literal["two.sided", "greater", "less"]
 TestKind = Literal["OSZT", "ISZT", "OSTT", "ISTT", "ANOVA", "Chi2"]
 
@@ -75,16 +77,6 @@ def _validate_omega_array(omega: Sequence[float] | np.ndarray) -> np.ndarray:
     if not np.all(np.isfinite(arr)) or np.any(arr <= 0.0):
         raise ValueError("Prior mode omega values must be finite and strictly positive.")
     return arr
-
-
-def _logsumexp_pair(a: float, b: float) -> float:
-    if math.isinf(a) and a < 0.0:
-        return b
-    if math.isinf(b) and b < 0.0:
-        return a
-    if a >= b:
-        return a + math.log1p(math.exp(b - a))
-    return b + math.log1p(math.exp(a - b))
 
 
 def _log_pochhammer(a: float, j: int) -> float:
@@ -653,17 +645,8 @@ def support_interval(
 
 
 def bf_from_log_bf(log_bf10: float, bf_type: str) -> float:
-    """Recode natural log(BF10) into BF10, BF01, or LogBF10 safely."""
-    if math.isnan(log_bf10):
-        return float("nan")
-    if bf_type == "LogBF10":
-        return float(log_bf10)
-    signed = -log_bf10 if bf_type == "BF01" else log_bf10
-    if signed > 709.782712893384:
-        return float("inf")
-    if signed < -745.1332191019412:
-        return 0.0
-    return float(math.exp(signed))
+    """Recode natural log(BF10) into BF10, BF01, or LogBF10 safely via `jasp_bayes.recode_bf`."""
+    return jbayes.recode_bf(jbayes.safe_exp(log_bf10), bf_type, log_bf10=log_bf10)
 
 
 def check_scipy_nct_sanity() -> bool:
