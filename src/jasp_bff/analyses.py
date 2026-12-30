@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BeforeValidator
 
 import jasp
 import jasp_graphs as jg
@@ -77,53 +77,15 @@ _PLOT_TITLES: dict[TestKind, str] = {
 }
 
 
-def _unwrap_qml(val: Any) -> Any:
-    if isinstance(val, dict):
-        if "$jaspFloat" in val and len(val) == 1:
-            tag = str(val["$jaspFloat"]).strip().lower()
-            if tag in ("inf", "+inf", "infinity", "+infinity"):
-                return float("inf")
-            if tag in ("-inf", "-infinity"):
-                return float("-inf")
-            if tag == "nan":
-                return float("nan")
-        if "value" in val and ("types" in val or "optionKey" in val):
-            return val["value"]
-    return val
-
-
-def _coerce_scalar(val: Any, default: Any = None) -> Any:
-    v = _unwrap_qml(val)
-    if isinstance(v, list):
-        if not v:
-            return default
-        v = _unwrap_qml(v[0])
-    return default if v is None else v
-
-
 def _coerce_float(val: Any, default: float, name: str) -> float:
-    v = _coerce_scalar(val, default)
-    if isinstance(v, bool):
-        raise ValueError(f"Option '{name}' must be numeric, got boolean.")
-    if isinstance(v, (int, float)):
-        return float(v)
-    s = str(v).strip().replace("\u2212", "-")
-    if not s:
+    v = jasp.qml.unwrap_component_scalar(val)
+    if v is None:
         return float(default)
-    sl = s.lower()
-    if sl in ("inf", "+inf", "infinity", "+infinity", "∞", "+∞"):
-        return float("inf")
-    if sl in ("-inf", "-infinity", "-∞"):
-        return float("-inf")
-    if sl == "nan":
-        return float("nan")
-    try:
-        vals = jasp.eval_formula(s)
-        if len(vals) != 1:
-            raise ValueError(f"Expected single number for '{name}', got {s!r}.")
-        return float(vals[0])
-    except Exception:
-        return float(jasp.parse_formula_num(s, default, name))
+    if isinstance(v, str):
+        v = v.strip().replace("\u2212", "-")
+        if not v:
+            return float(default)
+    return float(jasp.parse_formula_num(v, default=default, name=name, allow_inf=False))
 
 
 def _coerce_int(val: Any, default: int, name: str) -> int:
@@ -135,12 +97,8 @@ def _coerce_int(val: Any, default: int, name: str) -> int:
     return int(round(fv))
 
 
-def _clamp_plot_dim(val: Any, default: int) -> int:
-    try:
-        n = _coerce_int(val, default, "plotDim")
-    except Exception:
-        return default
-    return max(200, min(1600, n))
+def _clamp_plot_dim(val: int, default: int) -> int:
+    return max(200, min(1600, int(val) if val else default))
 
 
 def _bff_bf_title(bf_type: jg.BFType, alternative: AlternativeQML, *, maximum: bool) -> str:
@@ -156,103 +114,73 @@ def _bff_bf_title(bf_type: jg.BFType, alternative: AlternativeQML, *, maximum: b
     return f"Log(max[{sym}])" if maximum else f"Log({sym})"
 
 
-def _common_footnotes(test_kind: TestKind, r: float) -> list[jasp.Footnote]:
+def _common_footnotes(test_kind: TestKind, r: float) -> list[str]:
     es_lbl = effect_size_name(test_kind)
-    notes = [jasp.Footnote(id="fn_effect_size", text=f"Prior mode corresponds to {es_lbl}.")]
+    notes = [f"Prior mode corresponds to {es_lbl}."]
     if abs(r - 1.0) > 1e-12:
-        notes.append(
-            jasp.Footnote(
-                id="fn_prior_r",
-                text=f"The Bayes factor function was estimated with prior dispersion r = {r:.2f}.",
-            )
-        )
-    notes.append(jasp.Footnote(id="fn_cite_johnson", text=CITATION_JOHNSON_2023))
+        notes.append(f"The Bayes factor function was estimated with prior dispersion r = {r:.2f}.")
+    notes.append(CITATION_JOHNSON_2023)
     if abs(r - 1.0) > 1e-12:
-        notes.append(jasp.Footnote(id="fn_cite_datta", text=CITATION_DATTA_2025))
+        notes.append(CITATION_DATTA_2025)
     return notes
 
 
 # ── Pydantic Options Models (exact QML aliases for all 6 active analyses) ─────
 
 
-class _BFFBaseOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+_QmlAlternative = Annotated[
+    AlternativeQML, BeforeValidator(lambda v: jasp.qml.coerce_single_str(v, "equal"))
+]
+_QmlBFType = Annotated[
+    jg.BFType, BeforeValidator(lambda v: jasp.qml.coerce_single_str(v, "BF10"))
+]
 
-    alternative_hypothesis: AlternativeQML = Field(default="equal", alias="alternativeHypothesis")
-    bayes_factor_type: jg.BFType = Field(default="BF10", alias="bayesFactorType")
-    bayes_factor_with_prior_mode: bool = Field(default=False, alias="bayesFactorWithPriorMode")
-    bayes_factor_with_prior_mode_value: Any = Field(
-        default=1.0, alias="bayesFactorWithPriorModeValue"
-    )
-    plot_bayes_factor_function: bool = Field(default=True, alias="plotBayesFactorFunction")
-    plot_bayes_factor_function_additional_info: bool = Field(
-        default=True, alias="plotBayesFactorFunctionAdditionalInfo"
-    )
-    prior_dispersion_r: Any = Field(default=1.0, alias="priorDispersionR")
-    plot_width: Any = Field(default=420, alias="plotWidth")
-    plot_height: Any = Field(default=340, alias="plotHeight")
 
-    @model_validator(mode="before")
-    @classmethod
-    def _unwrap_envelopes(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out: dict[str, Any] = {}
-        for k, v in data.items():
-            uv = _unwrap_qml(v)
-            if k in (
-                "alternativeHypothesis",
-                "alternative_hypothesis",
-                "bayesFactorType",
-                "bayes_factor_type",
-            ):
-                uv = _coerce_scalar(uv, None)
-            elif k in (
-                "bayesFactorWithPriorMode",
-                "bayes_factor_with_prior_mode",
-                "plotBayesFactorFunction",
-                "plot_bayes_factor_function",
-                "plotBayesFactorFunctionAdditionalInfo",
-                "plot_bayes_factor_function_additional_info",
-            ):
-                uv = bool(_coerce_scalar(uv, False))
-            out[k] = uv
-        return out
+class _BFFBaseOptions(jasp.OptionsModel):
+    alternative_hypothesis: _QmlAlternative = "equal"
+    bayes_factor_type: _QmlBFType = "BF10"
+    bayes_factor_with_prior_mode: jasp.QmlBool = False
+    bayes_factor_with_prior_mode_value: Any = 1.0
+    plot_bayes_factor_function: jasp.QmlBool = True
+    plot_bayes_factor_function_additional_info: jasp.QmlBool = True
+    prior_dispersion_r: Any = 1.0
+    plot_width: jasp.QmlInt = 420
+    plot_height: jasp.QmlInt = 340
 
 
 class BFFOneSampleZTestOptions(_BFFBaseOptions):
-    z_statistic: Any = Field(default=0.0, alias="zStatistic")
-    sample_size: Any = Field(default=0, alias="sampleSize")
+    z_statistic: Any = 0.0
+    sample_size: Any = 0
 
 
 class BFFIndependentSamplesZTestOptions(_BFFBaseOptions):
-    z_statistic: Any = Field(default=0.0, alias="zStatistic")
-    sample_size_group_1: Any = Field(default=0, alias="sampleSizeGroup1")
-    sample_size_group_2: Any = Field(default=0, alias="sampleSizeGroup2")
+    z_statistic: Any = 0.0
+    sample_size_group_1: Any = 0
+    sample_size_group_2: Any = 0
 
 
 class BFFOneSampleTTestOptions(_BFFBaseOptions):
-    t_statistic: Any = Field(default=0.0, alias="tStatistic")
-    sample_size: Any = Field(default=0, alias="sampleSize")
+    t_statistic: Any = 0.0
+    sample_size: Any = 0
 
 
 class BFFIndependentSamplesTTestOptions(_BFFBaseOptions):
-    t_statistic: Any = Field(default=0.0, alias="tStatistic")
-    sample_size_group_1: Any = Field(default=0, alias="sampleSizeGroup1")
-    sample_size_group_2: Any = Field(default=0, alias="sampleSizeGroup2")
+    t_statistic: Any = 0.0
+    sample_size_group_1: Any = 0
+    sample_size_group_2: Any = 0
 
 
 class BFFANOVAOptions(_BFFBaseOptions):
-    f_statistic: Any = Field(default=0.0, alias="fStatistic")
-    sample_size: Any = Field(default=0, alias="sampleSize")
-    degrees_of_freedom_1: Any = Field(default=0, alias="degreesOfFreedom1")
-    degrees_of_freedom_2: Any = Field(default=0, alias="degreesOfFreedom2")
+    f_statistic: Any = 0.0
+    sample_size: Any = 0
+    degrees_of_freedom_1: Any = 0
+    degrees_of_freedom_2: Any = 0
 
 
 class BFFChi2Options(_BFFBaseOptions):
-    chi2_statistic: Any = Field(default=0.0, alias="chi2Statistic")
-    sample_size: Any = Field(default=0, alias="sampleSize")
-    degrees_of_freedom: Any = Field(default=0, alias="degreesOfFreedom")
+    chi2_statistic: Any = 0.0
+    sample_size: Any = 0
+    degrees_of_freedom: Any = 0
 
 
 # ── Granular CAS-Cached Compute Steps (decoupled from BF type & plot flags) ───
@@ -436,13 +364,7 @@ def _run_bff_analysis(
     if si_lo is not None and si_hi is not None:
         notes.insert(
             1,
-            jasp.Footnote(
-                id="fn_support_interval",
-                text=(
-                    f"Prior modes in [{si_lo:.2f}, {si_hi:.2f}] yield "
-                    f"{jg.bf_symbol('BF10', hyp)} ≥ 3."
-                ),
-            ),
+            f"Prior modes in [{si_lo:.2f}, {si_hi:.2f}] yield {jg.bf_symbol('BF10', hyp)} ≥ 3.",
         )
 
     report.table(
