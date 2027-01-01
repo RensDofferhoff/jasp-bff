@@ -1,4 +1,4 @@
-"""Exact closed-form and numerically stable Bayes Factor Functions (BFF) math engine.
+"""Exact closed-form and numerically stable Bayes Factor Functions (BFF) API.
 
 Implements the non-local normal-moment and gamma prior Bayes factor functions
 from:
@@ -8,9 +8,8 @@ from:
     functions based on test statistics and non-local moment prior densities.
     Statistics & Probability Letters, 219, 110330.
 
-All core computations operate in log space to avoid overflow/underflow and
-catastrophic cancellation across extreme test statistics, sample sizes, and
-fractional dispersion orders `r >= 1`.
+Numerical evaluation dispatches to the pure-Rust log-space `jaspBayesCore`
+kernel (`jaspbayes_rs`) via `jasp_bayes`.
 """
 
 from __future__ import annotations
@@ -20,7 +19,7 @@ from dataclasses import dataclass
 from typing import Literal, Sequence
 
 import numpy as np
-from scipy import integrate, optimize, special, stats
+from scipy import special, stats
 
 import jasp_bayes as jbayes
 
@@ -29,9 +28,6 @@ TestKind = Literal["OSZT", "ISZT", "OSTT", "ISTT", "ANOVA", "Chi2"]
 
 # Default grid matching BFF::*_test_BFF (`seq(0.01, 3, by = 0.01)`).
 DEFAULT_OMEGA_SEQUENCE: np.ndarray = np.round(np.arange(0.01, 3.0001, 0.01), 2)
-
-_LOG_SQRT_2PI = 0.5 * math.log(2.0 * math.pi)
-_LOG_2 = math.log(2.0)
 
 
 @dataclass(frozen=True)
@@ -59,10 +55,6 @@ def effect_size_name(test_kind: TestKind) -> str:
     raise ValueError(f"Unsupported test kind: {test_kind!r}")
 
 
-def _is_pos_int(x: float) -> bool:
-    return x >= 1.0 and abs(x - round(x)) <= 1e-12
-
-
 def _validate_r(r: float) -> float:
     rv = float(r)
     if not math.isfinite(rv) or rv < 1.0:
@@ -77,95 +69,6 @@ def _validate_omega_array(omega: Sequence[float] | np.ndarray) -> np.ndarray:
     if not np.all(np.isfinite(arr)) or np.any(arr <= 0.0):
         raise ValueError("Prior mode omega values must be finite and strictly positive.")
     return arr
-
-
-def _log_pochhammer(a: float, j: int) -> float:
-    if j == 0:
-        return 0.0
-    return math.lgamma(a + j) - math.lgamma(a)
-
-
-def _log_hyp1f1_b_plus_r(b: float, r: float, w: float) -> float:
-    """Compute log(1F1(b + r; b; w)) for b > 0, r >= 0, w >= 0 with zero cancellation."""
-    if w == 0.0:
-        return 0.0
-    if r == 0.0:
-        return w
-    if abs(r - 1.0) <= 1e-12:
-        return w + math.log1p(w / b)
-
-    # Exact Kummer finite polynomial for integer r >= 1:
-    # 1F1(b + r; b; w) = exp(w) * sum_{j=0}^r C(r, j) * w^j / (b)_j
-    if _is_pos_int(r):
-        ri = int(round(r))
-        log_w = math.log(w)
-        log_terms = [
-            math.lgamma(ri + 1.0)
-            - math.lgamma(j + 1.0)
-            - math.lgamma(ri - j + 1.0)
-            + j * log_w
-            - _log_pochhammer(b, j)
-            for j in range(ri + 1)
-        ]
-        m = max(log_terms)
-        return w + m + math.log(math.fsum(math.exp(t - m) for t in log_terms))
-
-    # Strictly positive power series summed outwards from peak index j0 ~ w + r.
-    a = b + r
-    log_w = math.log(w)
-    j0 = max(0, int(round(w + r)))
-
-    def _log_term(j: int) -> float:
-        return (
-            _log_pochhammer(a, j)
-            - _log_pochhammer(b, j)
-            + j * log_w
-            - math.lgamma(j + 1.0)
-        )
-
-    peak = _log_term(j0)
-    # One-step polish if peak is slightly shifted for moderate r.
-    while j0 > 0:
-        cand = peak + math.log(j0) + math.log(b + j0 - 1.0) - log_w - math.log(a + j0 - 1.0)
-        if cand > peak:
-            j0 -= 1
-            peak = cand
-        else:
-            break
-    while True:
-        cand = peak + math.log(a + j0) + log_w - math.log(b + j0) - math.log(j0 + 1.0)
-        if cand > peak:
-            j0 += 1
-            peak = cand
-        else:
-            break
-
-    total = 1.0
-    cutoff = -42.0
-
-    # Sum upward from j0.
-    cur = peak
-    j = j0
-    while True:
-        cur = cur + math.log(a + j) + log_w - math.log(b + j) - math.log(j + 1.0)
-        j += 1
-        diff = cur - peak
-        if diff < cutoff:
-            break
-        total += math.exp(diff)
-
-    # Sum downward from j0.
-    cur = peak
-    j = j0
-    while j > 0:
-        cur = cur + math.log(j) + math.log(b + j - 1.0) - log_w - math.log(a + j - 1.0)
-        j -= 1
-        diff = cur - peak
-        if diff < cutoff:
-            break
-        total += math.exp(diff)
-
-    return peak + math.log(total)
 
 
 def dnlnm(x: float | np.ndarray, tau2: float, r: float = 1.0, log: bool = False) -> float | np.ndarray:
@@ -204,232 +107,30 @@ def tau2_from_omega_gamma(omega: float, n: float, k: float, r: float) -> float:
     return (n * omega * omega) / (k + 2.0 * r - 2.0)
 
 
-def _log_int_pos_half_normal_moment(t0: float, r: float) -> float:
-    """Compute log( int_0^inf y^(2r) * phi(y - t0) dy ) stably for any t0 in R, r >= 1."""
-    # Exact closed form for r == 1 when t0 >= -2 (no cancellation).
-    if abs(r - 1.0) <= 1e-12 and t0 >= -2.0:
-        phi = math.exp(-0.5 * t0 * t0 - _LOG_SQRT_2PI)
-        cdf = float(special.ndtr(t0))
-        val = (1.0 + t0 * t0) * cdf + t0 * phi
-        if val > 0.0:
-            return math.log(val)
-
-    # Shift log integrand g(y) = 2r log(y) - 0.5*(y - t0)^2 - 0.5*log(2*pi) by its unique mode y* > 0.
-    disc = math.hypot(t0, math.sqrt(8.0 * r))
-    y_star = 0.5 * (t0 + disc) if t0 >= 0.0 else (4.0 * r) / (disc - t0)
-    two_r = 2.0 * r
-
-    def _log_g(y: float) -> float:
-        return two_r * math.log(y) - 0.5 * (y - t0) * (y - t0) - _LOG_SQRT_2PI
-
-    g_star = _log_g(y_star)
-    # Local curvature -g''(y*) = 2r / y*^2 + 1 => width sigma_eff <= 1.0.
-    sigma_eff = 1.0 / math.sqrt(two_r / (y_star * y_star) + 1.0)
-    lo = max(0.0, y_star - 16.0 * sigma_eff)
-    hi = y_star + 16.0 * sigma_eff
-
-    def _integrand(y: float) -> float:
-        if y <= 0.0:
-            return 0.0
-        d = _log_g(y) - g_star
-        if d < -700.0:
-            return 0.0
-        return math.exp(d)
-
-    val, _ = integrate.quad(_integrand, lo, hi, points=[y_star], epsabs=0.0, epsrel=1e-12, limit=200)
-    if val <= 0.0:
-        return float("-inf")
-    return g_star + math.log(val)
-
-
 def log_bf10_z_single(
     z_stat: float, tau2: float, r: float = 1.0, alternative: Alternative = "two.sided"
 ) -> float:
     """Exact log BF10 for a z-statistic under a normal-moment prior J(tau^2, r)."""
-    a = tau2 / (1.0 + tau2)
-    z2 = z_stat * z_stat
-
-    if alternative == "two.sided":
-        w = 0.5 * a * z2
-        return -(r + 0.5) * math.log1p(tau2) + _log_hyp1f1_b_plus_r(0.5, r, w)
-
-    z_dir = z_stat if alternative == "greater" else -z_stat
-    t0 = math.sqrt(a) * z_dir
-    log_int = _log_int_pos_half_normal_moment(t0, r)
-    # log(BF10_+) = log(2) - (r + 0.5)*log(1+tau^2) - r*log(2) - lgamma(r + 0.5) + 0.5*log(pi) + 0.5*t0^2 + log_int
-    # Check constant carefully:
-    # 2 * sqrt(2*pi*a) * a^r / ((2*tau^2)^(r + 0.5) * Gamma(r + 0.5)) * int_0^inf y^(2r) phi(y - t0) dy
-    # = 2 * sqrt(pi) * (1 + tau^2)^(-(r + 0.5)) / (2^r * Gamma(r + 0.5)) * int
-    const = (
-        (1.0 - r) * _LOG_2
-        + 0.5 * math.log(math.pi)
-        - (r + 0.5) * math.log1p(tau2)
-        - math.lgamma(r + 0.5)
-    )
-    return const + 0.5 * t0 * t0 + log_int
+    return jbayes.bff_z_logbf10(z_stat, tau2, r, alternative)
 
 
 def log_bf10_chi2_single(chi2_stat: float, df: float, tau2: float, r: float = 1.0) -> float:
     """Exact log BF10 for a chi²-statistic under Gamma(df/2 + r, rate = 1/(2*tau^2))."""
-    k = float(df)
-    a = tau2 / (1.0 + tau2)
-    w = 0.5 * a * chi2_stat
-    return -(0.5 * k + r) * math.log1p(tau2) + _log_hyp1f1_b_plus_r(0.5 * k, r, w)
-
-
-def _log_int_chi2_mixture(
-    df_mix: float,
-    log_cond_fn,
-    guess_w: float,
-) -> float:
-    """Compute log E_{W ~ chi2(df_mix)}[ exp(log_cond_fn(W)) ] in u = log(W) coordinates."""
-    half_d = 0.5 * df_mix
-    log_norm = half_d * _LOG_2 + math.lgamma(half_d)
-
-    def _log_integrand(u: float) -> float:
-        if u > 700.0:
-            return float("-inf")
-        w = math.exp(u)
-        if w <= 0.0:
-            return float("-inf")
-        return half_d * u - 0.5 * w - log_norm + log_cond_fn(w)
-
-    u_guess = math.log(max(guess_w, 1e-6))
-    # Bracket the mode around u_guess.
-    lo = u_guess - 6.0
-    hi = u_guess + 6.0
-    step = 4.0
-    f_g = _log_integrand(u_guess)
-    for _ in range(10):
-        if _log_integrand(lo) < f_g:
-            break
-        u_guess = lo
-        f_g = _log_integrand(u_guess)
-        lo -= step
-        step *= 1.5
-    step = 4.0
-    for _ in range(10):
-        if _log_integrand(hi) < f_g:
-            break
-        u_guess = hi
-        f_g = _log_integrand(u_guess)
-        hi += step
-        step *= 1.5
-
-    res = optimize.minimize_scalar(lambda u: -_log_integrand(u), bounds=(lo, hi), method="bounded")
-    u_star = float(res.x)
-    f_star = _log_integrand(u_star)
-
-    # Expand integration bounds until integrand falls below exp(-45) * peak.
-    left = u_star
-    span = 1.0
-    while left > -50.0 and _log_integrand(left) > f_star - 45.0:
-        left -= span
-        span *= 1.6
-    right = u_star
-    span = 1.0
-    while right < 700.0 and _log_integrand(right) > f_star - 45.0:
-        right += span
-        span *= 1.6
-
-    def _scaled(u: float) -> float:
-        d = _log_integrand(u) - f_star
-        if d < -700.0:
-            return 0.0
-        return math.exp(d)
-
-    val, _ = integrate.quad(_scaled, left, right, points=[u_star], epsabs=0.0, epsrel=1e-11, limit=200)
-    if val <= 0.0:
-        return float("-inf")
-    return f_star + math.log(val)
+    return jbayes.bff_chi2_logbf10(chi2_stat, df, tau2, r)
 
 
 def log_bf10_f_single(
     f_stat: float, df1: float, df2: float, tau2: float, r: float = 1.0
 ) -> float:
     """Exact log BF10 for an F(df1, df2) statistic under Gamma(df1/2 + r, 1/(2*tau^2))."""
-    k = float(df1)
-    m = float(df2)
-    if f_stat == 0.0:
-        return -(0.5 * k + r) * math.log1p(tau2)
-
-    kf = k * f_stat
-    denom_x = kf + m
-    x = kf / denom_x
-    a = tau2 / (1.0 + tau2)
-    q = a * x
-    # Cancellation-free 1 - q = (m * (1 + tau2) + k * f) / ((1 + tau2) * (k * f + m)).
-    one_minus_q = (m * (1.0 + tau2) + kf) / ((1.0 + tau2) * denom_x)
-    log_one_minus_q = math.log(one_minus_q)
-
-    if abs(r - 1.0) <= 1e-12:
-        return (
-            -(0.5 * k + 1.0) * math.log1p(tau2)
-            - (0.5 * (k + m) + 1.0) * log_one_minus_q
-            + math.log1p((m / k) * q)
-        )
-
-    # Finite strictly non-negative polynomial for integer r <= m / 2.
-    if _is_pos_int(r) and r <= 0.5 * m + 1e-12:
-        ri = int(round(r))
-        half_m = 0.5 * m
-        half_k = 0.5 * k
-        log_q = math.log(q)
-        log_terms = [0.0]
-        cur = 0.0
-        for j in range(1, ri + 1):
-            factor = (half_m - (j - 1)) * (ri - (j - 1)) / ((half_k + (j - 1)) * j)
-            if factor <= 0.0:
-                break
-            cur += math.log(factor) + log_q
-            log_terms.append(cur)
-        mx = max(log_terms)
-        log_poly = mx + math.log(math.fsum(math.exp(t - mx) for t in log_terms))
-        return (
-            -(0.5 * k + r) * math.log1p(tau2)
-            - (0.5 * (k + m) + r) * log_one_minus_q
-            + log_poly
-        )
-
-    # General fractional r (or integer r > m/2): exact chi2(k+m) mixture over Theorem 3.
-    # For W ~ chi2(k + m), BF10(f) = E_W[ BF10_chi2(W * x | k, tau2, r) ].
-    # Peak of integrand is around (k + m + 2r) / (1 - q).
-    guess_w = (k + m + 2.0 * r) / max(one_minus_q, 1e-12)
-    return _log_int_chi2_mixture(
-        k + m,
-        lambda w: log_bf10_chi2_single(w * x, k, tau2, r),
-        guess_w,
-    )
+    return jbayes.bff_f_logbf10(f_stat, df1, df2, tau2, r)
 
 
 def log_bf10_t_single(
     t_stat: float, df: float, tau2: float, r: float = 1.0, alternative: Alternative = "two.sided"
 ) -> float:
     """Exact log BF10 for a t(df) statistic under a normal-moment prior J(tau^2, r)."""
-    nu = float(df)
-    if alternative == "two.sided":
-        # Two-sided t_nu(lambda) is identical to F_{1, nu}(lambda^2) at f = t^2.
-        return log_bf10_f_single(t_stat * t_stat, 1.0, nu, tau2, r)
-
-    # Asymptotic limit for huge df where t -> z within < 1e-7.
-    if nu > 1e7:
-        return log_bf10_z_single(t_stat, tau2, r, alternative)
-
-    # Exact representation:
-    # BF10_+(t | nu, tau2, r) = E_{W ~ chi2(nu + 1)}[ BF10_z_+(t * sqrt(W / (nu + t^2)) | tau2, r) ].
-    t2 = t_stat * t_stat
-    scale_sq = t2 / (nu + t2)
-    a = tau2 / (1.0 + tau2)
-    sign = 1.0 if (t_stat >= 0.0) == (alternative == "greater") else -1.0
-    # Peak W: if aligned with alternative, W*(1 - a*scale_sq) ~ nu + 1 + 2r; else ~ nu + 1 + 2r.
-    denom = max(1.0 - a * scale_sq, 1e-12) if sign > 0.0 else 1.0
-    guess_w = (nu + 1.0 + 2.0 * r) / denom
-
-    return _log_int_chi2_mixture(
-        nu + 1.0,
-        lambda w: log_bf10_z_single(t_stat * math.sqrt(w / (nu + t2)), tau2, r, alternative),
-        guess_w,
-    )
+    return jbayes.bff_t_logbf10(t_stat, df, tau2, r, alternative)
 
 
 def _finalize_result(
@@ -497,7 +198,7 @@ def z_test_bff(
         else _validate_omega_array(DEFAULT_OMEGA_SEQUENCE if omega_sequence is None else omega_sequence)
     )
     tau2s = [tau2_from_omega_z_t(float(w), n_eff, rv) for w in grid]
-    log_bfs = [log_bf10_z_single(z, t2, rv, alternative) for t2 in tau2s]
+    log_bfs = jbayes.bff_z_grid(z, tau2s, rv, alternative)
     return _finalize_result(grid, log_bfs, tau2s, rv, kind, alternative)
 
 
@@ -543,7 +244,7 @@ def t_test_bff(
         else _validate_omega_array(DEFAULT_OMEGA_SEQUENCE if omega_sequence is None else omega_sequence)
     )
     tau2s = [tau2_from_omega_z_t(float(w), n_eff, rv) for w in grid]
-    log_bfs = [log_bf10_t_single(t, df, t2, rv, alternative) for t2 in tau2s]
+    log_bfs = jbayes.bff_t_grid(t, df, tau2s, rv, alternative)
     return _finalize_result(grid, log_bfs, tau2s, rv, kind, alternative)
 
 
@@ -578,7 +279,7 @@ def f_test_bff(
         else _validate_omega_array(DEFAULT_OMEGA_SEQUENCE if omega_sequence is None else omega_sequence)
     )
     tau2s = [tau2_from_omega_gamma(float(w), fn, k, rv) for w in grid]
-    log_bfs = [log_bf10_f_single(f, k, m, t2, rv) for t2 in tau2s]
+    log_bfs = jbayes.bff_f_grid(f, k, m, tau2s, rv)
     return _finalize_result(grid, log_bfs, tau2s, rv, "ANOVA", "two.sided")
 
 
@@ -609,7 +310,7 @@ def chi2_test_bff(
         else _validate_omega_array(DEFAULT_OMEGA_SEQUENCE if omega_sequence is None else omega_sequence)
     )
     tau2s = [tau2_from_omega_gamma(float(w), fn, k, rv) for w in grid]
-    log_bfs = [log_bf10_chi2_single(h, k, t2, rv) for t2 in tau2s]
+    log_bfs = jbayes.bff_chi2_grid(h, k, tau2s, rv)
     return _finalize_result(grid, log_bfs, tau2s, rv, "Chi2", "two.sided")
 
 
