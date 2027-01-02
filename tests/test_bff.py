@@ -560,3 +560,83 @@ def test_layer3_extreme_statistics_remain_finite_and_plottable():
     for res in (r_z_hi, r_z_neg, r_t_hi, r_f_hi, r_c_hi, r_z_zero):
         val = res.table("summaryTable").rows[0]["bf"]
         assert math.isfinite(val)
+
+
+def test_bff_curve_plot_x_range_clean_ticks_and_margin_evidence_labels():
+    """BFF curve plots use Classic [0, 1] x-range by default, clean ticks, and right-margin labels."""
+    # 1. Chi2 default scenario: exact Johnson (2023) math, x in [0, 1], Jeffreys BF10 ticks, margin labels
+    r_c1 = _run(
+        bff_chi2,
+        {
+            "chi2Statistic": 10.5,
+            "sampleSize": 80,
+            "degreesOfFreedom": 3,
+            "priorDispersionR": 1.0,
+            "bayesFactorType": "BF10",
+            "bayesFactorWithPriorMode": True,
+            "bayesFactorWithPriorModeValue": 0.5,
+            "plotBayesFactorFunction": True,
+            "plotBayesFactorFunctionAdditionalInfo": True,
+        },
+    )
+    assert math.isclose(r_c1.table("summaryTable").rows[0]["bf"], 7.323828364421007, rel_tol=1e-10)
+    assert math.isclose(r_c1.table("summaryTable").rows[0]["priorMode"], 0.24, abs_tol=1e-12)
+    assert math.isclose(r_c1.table("omegaTable").rows[0]["bf"], 2.3871921684417026, rel_tol=1e-10)
+    assert math.isclose(
+        r_c1.table("omegaTable").rows[0]["bf"],
+        _quad_chi2_bf(10.5, 3.0, 80.0 * 0.5**2 / 3.0, 1.0),
+        rel_tol=1e-8,
+    )
+
+    spec1 = _walk_plots(r_c1.document.model_dump(by_alias=True)["nodes"], "bff_chi2")[0]["spec"]
+    line1 = [ly for ly in spec1["layer"] if ly["mark"]["type"] == "line"][0]
+    text1 = [ly for ly in spec1["layer"] if ly["mark"]["type"] == "text"][0]
+    assert line1["encoding"]["x"]["scale"]["domain"] == [0.0, 1.0]
+    assert line1["encoding"]["y"]["title"] == "BF₁₀"
+    assert "labelExpr" in line1["encoding"]["y"]["axis"]
+    assert text1["encoding"]["x"] == {"value": "width"}
+    assert text1["mark"]["align"] == "left"
+    assert text1["mark"]["dx"] > 0
+    assert not text1["mark"].get("clip", False)
+    pts1 = [ly for ly in spec1["layer"] if ly["mark"]["type"] == "point"][0]
+    assert isinstance(pts1["encoding"]["color"]["sort"], list)
+
+    # 2. Extreme-range Chi2 (Johnson 2023 n=707, df=6, r=2.5): x in [0, 1], strictly round integer log(BF) ticks
+    r_c2 = _run(
+        bff_chi2,
+        {
+            "chi2Statistic": 12.646,
+            "sampleSize": 707,
+            "degreesOfFreedom": 6,
+            "priorDispersionR": 2.5,
+            "bayesFactorType": "LogBF10",
+            "bayesFactorWithPriorMode": False,
+            "plotBayesFactorFunction": True,
+            "plotBayesFactorFunctionAdditionalInfo": True,
+        },
+    )
+    spec2 = _walk_plots(r_c2.document.model_dump(by_alias=True)["nodes"], "bff_chi2")[0]["spec"]
+    line2 = [ly for ly in spec2["layer"] if ly["mark"]["type"] == "line"][0]
+    assert line2["encoding"]["x"]["scale"]["domain"] == [0.0, 1.0]
+    assert line2["encoding"]["y"]["title"] == "log(BF₁₀)"
+    ticks2 = line2["encoding"]["y"]["axis"]["values"]
+    assert all(abs(t - round(t)) < 1e-9 for t in ticks2), f"Expected round integer ticks, got {ticks2}"
+    assert 0.0 in ticks2
+
+    # 3. User prior mode > 1.0 expands x-domain cleanly beyond 1.0 so marker stays visible
+    r_wide = _run(
+        bff_chi2,
+        {
+            "chi2Statistic": 10.5,
+            "sampleSize": 80,
+            "degreesOfFreedom": 3,
+            "bayesFactorType": "BF10",
+            "bayesFactorWithPriorMode": True,
+            "bayesFactorWithPriorModeValue": 1.8,
+            "plotBayesFactorFunction": True,
+        },
+    )
+    spec_w = _walk_plots(r_wide.document.model_dump(by_alias=True)["nodes"], "bff_chi2")[0]["spec"]
+    line_w = [ly for ly in spec_w["layer"] if ly["mark"]["type"] == "line"][0]
+    assert line_w["encoding"]["x"]["scale"]["domain"][0] == 0.0
+    assert line_w["encoding"]["x"]["scale"]["domain"][1] >= 1.8
